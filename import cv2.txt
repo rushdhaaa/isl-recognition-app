@@ -1,0 +1,284 @@
+import cv2
+import numpy as np
+import mediapipe as mp
+import os
+import json
+from pathlib import Path
+from sklearn.model_selection import train_test_split
+from tensorflow.keras.models import Sequential
+from tensorflow.keras.layers import LSTM, Dense, Dropout
+from tensorflow.keras.utils import to_categorical
+import tensorflow as tf
+
+class ISLTrainer:
+    def __init__(self, dataset_path="isl_datasets/INCLUDE"):
+        self.dataset_path = Path(dataset_path)
+        self.mp_hands = mp.solutions.hands
+        self.mp_pose = mp.solutions.pose
+        self.mp_face = mp.solutions.face_mesh
+        
+        # Initialize MediaPipe
+        self.hands = self.mp_hands.Hands(
+            static_image_mode=False,
+            max_num_hands=2,
+            min_detection_confidence=0.7,
+            min_tracking_confidence=0.5
+        )
+        
+        self.pose = self.mp_pose.Pose(
+            static_image_mode=False,
+            min_detection_confidence=0.7,
+            min_tracking_confidence=0.5
+        )
+        
+        # Fixed feature dimensions
+        self.HAND_LANDMARKS = 21 * 3  # 21 landmarks * (x,y,z)
+        self.POSE_LANDMARKS = 33 * 3  # 33 pose landmarks * (x,y,z)
+        self.TOTAL_FEATURES = (self.HAND_LANDMARKS * 2) + self.POSE_LANDMARKS  # Both hands + pose
+        
+        print(f"🎯 Feature dimensions: {self.TOTAL_FEATURES} features per frame")
+    
+    def extract_landmarks(self, frame):
+        """Extract landmarks with proper error handling and fixed dimensions"""
+        try:
+            # Convert BGR to RGB
+            rgb_frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+            
+            # Initialize feature array with zeros
+            features = np.zeros(self.TOTAL_FEATURES)
+            
+            # Extract hand landmarks
+            hand_results = self.hands.process(rgb_frame)
+            if hand_results.multi_hand_landmarks:
+                for idx, hand_landmarks in enumerate(hand_results.multi_hand_landmarks):
+                    if idx < 2:  # Maximum 2 hands
+                        start_idx = idx * self.HAND_LANDMARKS
+                        for i, landmark in enumerate(hand_landmarks.landmark):
+                            if i < 21:  # Ensure we don't exceed 21 landmarks
+                                base_idx = start_idx + (i * 3)
+                                features[base_idx] = landmark.x
+                                features[base_idx + 1] = landmark.y
+                                features[base_idx + 2] = landmark.z
+            
+            # Extract pose landmarks
+            pose_results = self.pose.process(rgb_frame)
+            if pose_results.pose_landmarks:
+                pose_start_idx = self.HAND_LANDMARKS * 2  # After both hands
+                for i, landmark in enumerate(pose_results.pose_landmarks.landmark):
+                    if i < 33:  # Ensure we don't exceed 33 landmarks
+                        base_idx = pose_start_idx + (i * 3)
+                        features[base_idx] = landmark.x
+                        features[base_idx + 1] = landmark.y
+                        features[base_idx + 2] = landmark.z
+            
+            return features
+            
+        except Exception as e:
+            print(f"⚠️  Error extracting landmarks: {e}")
+            # Return zero features if extraction fails
+            return np.zeros(self.TOTAL_FEATURES)
+    
+    def process_video(self, video_path, max_frames=30):
+        """Process video and extract sequence of landmarks"""
+        try:
+            cap = cv2.VideoCapture(str(video_path))
+            
+            if not cap.isOpened():
+                print(f"❌ Cannot open video: {video_path}")
+                return None
+            
+            frames_processed = 0
+            sequence = []
+            
+            while frames_processed < max_frames:
+                ret, frame = cap.read()
+                if not ret:
+                    break
+                
+                # Extract landmarks for this frame
+                landmarks = self.extract_landmarks(frame)
+                sequence.append(landmarks)
+                frames_processed += 1
+            
+            cap.release()
+            
+            # Pad or truncate sequence to fixed length
+            sequence = np.array(sequence)
+            
+            if len(sequence) < max_frames:
+                # Pad with zeros if too short
+                padding = np.zeros((max_frames - len(sequence), self.TOTAL_FEATURES))
+                sequence = np.vstack([sequence, padding])
+            elif len(sequence) > max_frames:
+                # Truncate if too long
+                sequence = sequence[:max_frames]
+            
+            print(f"✅ Processed: {video_path.name} -> Shape: {sequence.shape}")
+            return sequence
+            
+        except Exception as e:
+            print(f"❌ Error processing video {video_path}: {e}")
+            return None
+    
+    def load_dataset(self):
+        """Load and process all videos in the dataset"""
+        print("🔄 Loading dataset...")
+        
+        # Load labels
+        labels_file = self.dataset_path / "labels" / "video_labels.json"
+        if not labels_file.exists():
+            raise FileNotFoundError("Labels file not found! Run generate_labels.py first.")
+        
+        with open(labels_file, 'r') as f:
+            video_labels = json.load(f)
+        
+        X = []  # Features
+        y = []  # Labels
+        processed_videos = 0
+        
+        print(f"📊 Processing {len(video_labels)} videos...")
+        
+        for video_info in video_labels[:50]:  # Process first 50 videos for testing
+            video_path = self.dataset_path / video_info['video_path']
+            
+            if video_path.exists():
+                # Process video
+                sequence = self.process_video(video_path)
+                
+                if sequence is not None:
+                    X.append(sequence)
+                    y.append(video_info['gesture_id'])
+                    processed_videos += 1
+                    
+                    if processed_videos % 10 == 0:
+                        print(f"📈 Processed {processed_videos} videos...")
+            else:
+                print(f"⚠️  Video not found: {video_path}")
+        
+        if len(X) == 0:
+            raise ValueError("No videos were successfully processed!")
+        
+        X = np.array(X)
+        y = np.array(y)
+        
+        print(f"✅ Dataset loaded successfully!")
+        print(f"📊 Features shape: {X.shape}")
+        print(f"📊 Labels shape: {y.shape}")
+        print(f"🎯 Unique gestures: {len(np.unique(y))}")
+        
+        return X, y
+    
+    def create_model(self, num_classes, sequence_length=30):
+        """Create LSTM model for gesture recognition"""
+        model = Sequential([
+            LSTM(128, return_sequences=True, input_shape=(sequence_length, self.TOTAL_FEATURES)),
+            Dropout(0.2),
+            LSTM(64, return_sequences=False),
+            Dropout(0.2),
+            Dense(32, activation='relu'),
+            Dropout(0.2),
+            Dense(num_classes, activation='softmax')
+        ])
+        
+        model.compile(
+            optimizer='adam',
+            loss='categorical_crossentropy',
+            metrics=['accuracy']
+        )
+        
+        return model
+    
+    def train_model(self):
+        """Main training function"""
+        try:
+            print("🚀 Starting ISL Gesture Recognition Training...")
+            print("=" * 60)
+            
+            # Load dataset
+            X, y = self.load_dataset()
+            
+            # Convert labels to categorical
+            num_classes = len(np.unique(y))
+            y_categorical = to_categorical(y, num_classes)
+            
+            # Split dataset
+            X_train, X_val, y_train, y_val = train_test_split(
+                X, y_categorical, test_size=0.2, random_state=42, stratify=y
+            )
+            
+            print(f"📈 Training samples: {X_train.shape[0]}")
+            print(f"📈 Validation samples: {X_val.shape[0]}")
+            
+            # Create model
+            model = self.create_model(num_classes)
+            print(f"🧠 Model created with {num_classes} classes")
+            
+            # Training callbacks
+            callbacks = [
+                tf.keras.callbacks.EarlyStopping(
+                    monitor='val_loss',
+                    patience=10,
+                    restore_best_weights=True
+                ),
+                tf.keras.callbacks.ReduceLROnPlateau(
+                    monitor='val_loss',
+                    factor=0.5,
+                    patience=5,
+                    min_lr=0.0001
+                )
+            ]
+            
+            print("\n🏋️‍♂️ Starting training...")
+            print("=" * 60)
+            
+            # Train model
+            history = model.fit(
+                X_train, y_train,
+                validation_data=(X_val, y_val),
+                epochs=50,
+                batch_size=8,
+                callbacks=callbacks,
+                verbose=1
+            )
+            
+            # Save model
+            model_path = self.dataset_path / "trained_model.h5"
+            model.save(model_path)
+            
+            print(f"\n✅ Training completed!")
+            print(f"💾 Model saved to: {model_path}")
+            
+            # Print final results
+            final_train_acc = history.history['accuracy'][-1]
+            final_val_acc = history.history['val_accuracy'][-1]
+            
+            print(f"📊 Final Training Accuracy: {final_train_acc:.3f}")
+            print(f"📊 Final Validation Accuracy: {final_val_acc:.3f}")
+            
+            return model, history
+            
+        except Exception as e:
+            print(f"❌ Training failed: {e}")
+            import traceback
+            traceback.print_exc()
+            return None, None
+
+def main():
+    """Main function to run training"""
+    print("🎯 ISL Gesture Recognition Training")
+    print("=" * 60)
+    
+    # Initialize trainer
+    trainer = ISLTrainer()
+    
+    # Start training
+    model, history = trainer.train_model()
+    
+    if model is not None:
+        print("\n🎉 Training completed successfully!")
+        print("Your model is ready for gesture recognition!")
+    else:
+        print("\n❌ Training failed. Check the errors above.")
+
+if __name__ == "__main__":
+    main()
